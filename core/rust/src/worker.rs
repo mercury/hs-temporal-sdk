@@ -1,4 +1,4 @@
-use ffi_convert::{AsRust, CArray, CDrop, CDropError, CReprOf, RawBorrow, RawPointerConverter};
+use ffi_convert::{AsRust, CArray, CDrop, CDropError, CReprOf, RawPointerConverter};
 use libc::c_char;
 use prost::Message;
 use std::collections::{HashMap, HashSet};
@@ -25,7 +25,9 @@ use tokio::sync::mpsc::{Sender, channel};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::client;
-use crate::runtime::{self, Capability, HsCallback, MVar};
+use crate::runtime::{
+    self, Capability, HsCallback, MVar, byte_array, c_string_safe, copy_byte_array,
+};
 use serde::{Deserialize, Serialize};
 
 pub struct WorkerRef {
@@ -34,7 +36,7 @@ pub struct WorkerRef {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum SlotSupplierConfig {
     #[serde(rename = "fixed_size")]
     FixedSize { slots: usize },
@@ -44,17 +46,21 @@ pub enum SlotSupplierConfig {
         maximum_slots: Option<usize>,
         ramp_throttle_ms: Option<u64>,
     },
+    /// `handle` is the `HaskellSlotSupplierInner` pointer that
+    /// `hs_temporal_new_custom_slot_supplier` returned, stored as a number.
     #[serde(rename = "custom")]
     Custom { handle: u64 },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceBasedTunerConfig {
     pub target_memory_usage: f64,
     pub target_cpu_usage: f64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct TunerConfig {
     pub workflow_slot_supplier: Option<SlotSupplierConfig>,
     pub activity_slot_supplier: Option<SlotSupplierConfig>,
@@ -63,11 +69,12 @@ pub struct TunerConfig {
     pub resource_based_tuner_options: Option<ResourceBasedTunerConfig>,
 }
 
-impl<SK: SlotKind + Send + Sync + 'static> From<&SlotSupplierConfig>
+impl<SK: SlotKind + Send + Sync + 'static> TryFrom<&SlotSupplierConfig>
     for temporalio_sdk_core::SlotSupplierOptions<SK>
 {
-    fn from(cfg: &SlotSupplierConfig) -> SlotSupplierOptions<SK> {
-        match cfg {
+    type Error = WorkerError;
+    fn try_from(cfg: &SlotSupplierConfig) -> Result<SlotSupplierOptions<SK>, WorkerError> {
+        let options = match cfg {
             SlotSupplierConfig::FixedSize { slots } => {
                 SlotSupplierOptions::FixedSize { slots: *slots }
             }
@@ -82,19 +89,21 @@ impl<SK: SlotKind + Send + Sync + 'static> From<&SlotSupplierConfig>
             )),
             SlotSupplierConfig::Custom { handle } => {
                 let inner_ptr = *handle as *const HaskellSlotSupplierInner;
-                let inner = unsafe { &*inner_ptr };
+                // Null is the only invalid handle that can be detected here.
+                let inner = unsafe { inner_ptr.as_ref() }.ok_or_else(|| {
+                    WorkerError::new(
+                        WorkerErrorCode::InvalidWorkerConfig,
+                        "custom slot supplier handle is null",
+                    )
+                })?;
                 let supplier: HaskellSlotSupplier<SK> = HaskellSlotSupplier {
-                    inner: Arc::new(HaskellSlotSupplierInner {
-                        reserve_fn: inner.reserve_fn,
-                        try_reserve_fn: inner.try_reserve_fn,
-                        mark_used_fn: inner.mark_used_fn,
-                        release_fn: inner.release_fn,
-                    }),
+                    inner: Arc::new(*inner),
                     _phantom: PhantomData,
                 };
                 SlotSupplierOptions::Custom(Arc::new(supplier))
             }
-        }
+        };
+        Ok(options)
     }
 }
 
@@ -108,19 +117,15 @@ impl TryFrom<&TunerConfig> for TunerHolderOptions {
                 .build()
         });
 
-        let any_resource_based = matches!(
-            cfg.workflow_slot_supplier,
-            Some(SlotSupplierConfig::ResourceBased { .. })
-        ) || matches!(
-            cfg.activity_slot_supplier,
-            Some(SlotSupplierConfig::ResourceBased { .. })
-        ) || matches!(
-            cfg.local_activity_slot_supplier,
-            Some(SlotSupplierConfig::ResourceBased { .. })
-        ) || matches!(
-            cfg.nexus_slot_supplier,
-            Some(SlotSupplierConfig::ResourceBased { .. })
-        );
+        let suppliers = [
+            &cfg.workflow_slot_supplier,
+            &cfg.activity_slot_supplier,
+            &cfg.local_activity_slot_supplier,
+            &cfg.nexus_slot_supplier,
+        ];
+        let any_resource_based = suppliers
+            .iter()
+            .any(|s| matches!(s, Some(SlotSupplierConfig::ResourceBased { .. })));
 
         if any_resource_based && maybe_resource_opts.is_none() {
             return Err(WorkerError {
@@ -129,11 +134,10 @@ impl TryFrom<&TunerConfig> for TunerHolderOptions {
             });
         }
 
-        let maybe_workflow_slot_opts = cfg.workflow_slot_supplier.as_ref().map(Into::into);
-        let maybe_activity_slot_opts = cfg.activity_slot_supplier.as_ref().map(Into::into);
-        let maybe_local_activity_slot_opts =
-            cfg.local_activity_slot_supplier.as_ref().map(Into::into);
-        let maybe_nexus_slot_opts = cfg.nexus_slot_supplier.as_ref().map(Into::into);
+        let maybe_workflow_slot_opts = slot_options(&cfg.workflow_slot_supplier)?;
+        let maybe_activity_slot_opts = slot_options(&cfg.activity_slot_supplier)?;
+        let maybe_local_activity_slot_opts = slot_options(&cfg.local_activity_slot_supplier)?;
+        let maybe_nexus_slot_opts = slot_options(&cfg.nexus_slot_supplier)?;
 
         TunerHolderOptions::builder()
             .maybe_workflow_slot_options(maybe_workflow_slot_opts)
@@ -147,6 +151,12 @@ impl TryFrom<&TunerConfig> for TunerHolderOptions {
                 message: format!("Invalid tuner config: {}", err),
             })
     }
+}
+
+fn slot_options<SK: SlotKind + Send + Sync + 'static>(
+    cfg: &Option<SlotSupplierConfig>,
+) -> Result<Option<SlotSupplierOptions<SK>>, WorkerError> {
+    cfg.as_ref().map(SlotSupplierOptions::try_from).transpose()
 }
 
 impl TryFrom<&TunerConfig> for TunerHolder {
@@ -188,6 +198,7 @@ pub struct SlotReserveCompletion {
     sender: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+#[derive(Clone, Copy)]
 pub struct HaskellSlotSupplierInner {
     reserve_fn: ReserveSlotFn,
     try_reserve_fn: TryReserveSlotFn,
@@ -376,6 +387,7 @@ pub unsafe extern "C" fn hs_temporal_slot_reserve_complete(completion: *mut Slot
 /// Where possible, we'll try to adhere to the naming conventions used in the Rust SDK, and most of the field comments
 /// have been copied verbatim from the upstream [temporal::sdk_core::worker::WorkerConfig] fields.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkerConfig {
     /// The Temporal service namespace this worker is bound to.
     namespace: String,
@@ -624,12 +636,37 @@ pub struct WorkerError {
     message: String,
 }
 
+impl std::fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl WorkerError {
+    fn new(code: WorkerErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(CReprOf, AsRust, RawPointerConverter, CDrop)]
 #[target_type(WorkerError)]
 pub struct CWorkerError {
     code: WorkerErrorCode,
     message: *const c_char,
+}
+
+impl From<WorkerError> for CWorkerError {
+    fn from(err: WorkerError) -> Self {
+        CWorkerError::c_repr_of(WorkerError {
+            message: c_string_safe(err.message),
+            ..err
+        })
+        .expect("a message without NUL bytes has a C representation")
+    }
 }
 
 struct FormattedError {
@@ -641,6 +678,23 @@ struct FormattedError {
 #[target_type(FormattedError)]
 pub struct CWorkerValidationError {
     message: *const c_char,
+}
+
+impl runtime::CError for CWorkerError {
+    type Rust = WorkerError;
+}
+
+impl runtime::CError for CWorkerValidationError {
+    type Rust = String;
+}
+
+impl From<String> for CWorkerValidationError {
+    fn from(message: String) -> Self {
+        CWorkerValidationError::c_repr_of(FormattedError {
+            message: c_string_safe(message),
+        })
+        .expect("a message without NUL bytes has a C representation")
+    }
 }
 
 // TODO: [publish-crate]
@@ -716,39 +770,51 @@ pub unsafe extern "C" fn hs_temporal_new_worker(
     result_slot: *mut *mut WorkerRef,
     error_slot: *mut *mut CWorkerError,
 ) {
-    let client_ref = unsafe { client.as_ref() }.expect("client is null");
-    let config_json = unsafe { CArray::raw_borrow(config).unwrap() };
-    let config = serde_json::from_slice(&config_json.as_rust().unwrap().clone()).map_err(|err| {
-        WorkerError {
-            code: WorkerErrorCode::InvalidWorkerConfig,
-            message: format!("{}", err),
-        }
-    });
-
-    match config {
-        Ok(config) => {
-            let result = new_worker(client_ref, config);
-            match result {
-                Ok(worker_ref) => {
-                    unsafe { *result_slot = Box::into_raw(Box::new(worker_ref)) };
-                }
-                Err(worker_error) => {
-                    unsafe {
-                        *error_slot = CWorkerError::c_repr_of(worker_error)
-                            .unwrap()
-                            .into_raw_pointer_mut()
-                    };
-                }
-            }
-        }
-        Err(worker_error) => {
-            unsafe {
-                *error_slot = CWorkerError::c_repr_of(worker_error)
-                    .unwrap()
-                    .into_raw_pointer_mut()
-            };
-        }
+    let result = unsafe { client.as_ref() }
+        .ok_or_else(|| WorkerError::new(WorkerErrorCode::SDKError, "client is null"))
+        .and_then(|client_ref| {
+            let config = unsafe { read_worker_config(config) }?;
+            new_worker(client_ref, config)
+        });
+    match result {
+        Ok(worker_ref) => unsafe { *result_slot = Box::into_raw(Box::new(worker_ref)) },
+        Err(worker_error) => unsafe {
+            *error_slot = CWorkerError::from(worker_error).into_raw_pointer_mut()
+        },
     }
+}
+
+/// Parse the worker configuration sent by `Temporal.Core.Worker`.
+pub(crate) fn parse_worker_config(json: &[u8]) -> Result<WorkerConfig, WorkerError> {
+    serde_json::from_slice(json).map_err(|err| {
+        WorkerError::new(
+            WorkerErrorCode::InvalidWorkerConfig,
+            format!("Invalid worker config: {err}"),
+        )
+    })
+}
+
+/// # Safety
+///
+/// See [runtime::copy_byte_array].
+unsafe fn read_worker_config(config: *const CArray<u8>) -> Result<WorkerConfig, WorkerError> {
+    let json = unsafe { copy_byte_array(config, "worker config") }
+        .map_err(|message| WorkerError::new(WorkerErrorCode::InvalidWorkerConfig, message))?;
+    parse_worker_config(&json)
+}
+
+/// Read a caller-supplied byte array, reporting a null pointer as `code`.
+///
+/// # Safety
+///
+/// See [runtime::copy_byte_array].
+unsafe fn read_bytes(
+    array: *const CArray<u8>,
+    description: &str,
+    code: WorkerErrorCode,
+) -> Result<Vec<u8>, WorkerError> {
+    unsafe { copy_byte_array(array, description) }
+        .map_err(|message| WorkerError::new(code, message))
 }
 
 fn new_replay_worker(
@@ -784,173 +850,151 @@ pub unsafe extern "C" fn hs_temporal_new_replay_worker(
     history_slot: *mut *mut HistoryPusher,
     error_slot: *mut *mut CWorkerError,
 ) {
-    let runtime_ref = unsafe { runtime.as_ref() }.expect("client is null");
-    let config_json = unsafe { CArray::raw_borrow(config).unwrap() };
-    let config =
-        serde_json::from_slice(&config_json.as_rust().unwrap()).map_err(|err| WorkerError {
-            code: WorkerErrorCode::InvalidWorkerConfig,
-            message: format!("{}", err),
+    let result = unsafe { runtime.as_ref() }
+        .ok_or_else(|| WorkerError::new(WorkerErrorCode::SDKError, "runtime is null"))
+        .and_then(|runtime_ref| {
+            let config = unsafe { read_worker_config(config) }?;
+            new_replay_worker(runtime_ref, config)
         });
+    match result {
+        Ok((worker_ref, history_pusher)) => unsafe {
+            *worker_slot = Box::into_raw(Box::new(worker_ref));
+            *history_slot = Box::into_raw(Box::new(history_pusher));
+        },
+        Err(worker_error) => unsafe {
+            *error_slot = CWorkerError::from(worker_error).into_raw_pointer_mut()
+        },
+    }
+}
 
-    match config {
-        Ok(config) => {
-            let result = new_replay_worker(runtime_ref, config);
-            match result {
-                Ok((worker_ref, history_pusher)) => unsafe {
-                    *worker_slot = Box::into_raw(Box::new(worker_ref));
-                    *history_slot = Box::into_raw(Box::new(history_pusher));
-                },
-                Err(worker_error) => {
-                    unsafe {
-                        *error_slot = CWorkerError::c_repr_of(worker_error)
-                            .unwrap()
-                            .into_raw_pointer_mut()
-                    };
-                }
-            }
+fn poll_error(err: PollError, failure_prefix: &str) -> WorkerError {
+    match err {
+        PollError::ShutDown => {
+            WorkerError::new(WorkerErrorCode::PollShutdownError, "Poll shutdown error")
         }
-        Err(worker_error) => {
-            unsafe {
-                *error_slot = CWorkerError::c_repr_of(worker_error)
-                    .unwrap()
-                    .into_raw_pointer_mut()
-            };
-        }
+        err => WorkerError::new(
+            WorkerErrorCode::PollFailure,
+            format!("{failure_prefix}{err}"),
+        ),
     }
 }
 
 impl WorkerRef {
+    /// The Core worker, unless finalization has already taken it.
+    ///
+    /// Haskell checks the worker lifecycle before each call, but a call can
+    /// still race with `finalize_shutdown`; report that as `code`.
+    fn core_worker(
+        &self,
+        code: WorkerErrorCode,
+    ) -> Result<Arc<temporalio_sdk_core::Worker>, WorkerError> {
+        self.worker
+            .clone()
+            .ok_or_else(|| WorkerError::new(code, "Worker finalization has already started"))
+    }
+
     fn poll_workflow_activation(&self, hs: HsCallback<CArray<u8>, CWorkerError>) {
-        let worker = self.worker.as_ref().unwrap().clone();
-        self.runtime.future_result_into_hs(hs, async move {
-            let bytes = match worker.poll_workflow_activation().await {
-                Ok(act) => Ok(act.encode_to_vec()),
-                Err(PollError::ShutDown) => Err(WorkerError {
-                    code: WorkerErrorCode::PollShutdownError,
-                    message: "Poll shutdown error".to_string(),
-                }),
-                Err(err) => Err(WorkerError {
-                    code: WorkerErrorCode::PollFailure,
-                    message: format!("{}", err),
-                }),
-            };
-            Ok(
-                CArray::c_repr_of(bytes.map_err(|err| CWorkerError::c_repr_of(err).unwrap())?)
-                    .unwrap(),
-            )
+        let worker = self.core_worker(WorkerErrorCode::PollShutdownError);
+        self.runtime.spawn_reporting(hs, async move {
+            let act = worker?
+                .poll_workflow_activation()
+                .await
+                .map_err(|err| poll_error(err, ""))?;
+            Ok(byte_array(act.encode_to_vec()))
         })
     }
 
     fn poll_activity_task(&self, hs: HsCallback<CArray<u8>, CWorkerError>) {
-        let worker = self.worker.as_ref().unwrap().clone();
-        self.runtime.future_result_into_hs(hs, async move {
-            let bytes = (match worker.poll_activity_task().await {
-                Ok(task) => Ok(task.encode_to_vec()),
-                Err(PollError::ShutDown) => Err(WorkerError {
-                    code: WorkerErrorCode::PollShutdownError,
-                    message: "Poll shutdown error".to_string(),
-                }),
-                Err(err) => Err(WorkerError {
-                    code: WorkerErrorCode::PollFailure,
-                    message: format!("Poll failure: {}", err),
-                }),
-            })
-            .map_err(|err| CWorkerError::c_repr_of(err).unwrap());
-            Ok(CArray::c_repr_of(bytes?).unwrap())
-        })
-    }
-
-    fn complete_workflow_activation(&self, hs: HsCallback<CUnit, CWorkerError>, proto: &[u8]) {
-        let worker = self.worker.as_ref().unwrap().clone();
-        let completion = WorkflowActivationCompletion::decode(proto);
-        self.runtime.future_result_into_hs(hs, async move {
-            let completion = completion.map_err(|err| {
-                CWorkerError::c_repr_of(WorkerError {
-                    code: WorkerErrorCode::InvalidProto,
-                    message: format!("Invalid proto: {}", err),
-                })
-                .unwrap()
-            })?;
-            worker
-                .complete_workflow_activation(completion)
+        let worker = self.core_worker(WorkerErrorCode::PollShutdownError);
+        self.runtime.spawn_reporting(hs, async move {
+            let task = worker?
+                .poll_activity_task()
                 .await
-                .map_err(|err| {
-                    CWorkerError::c_repr_of(WorkerError {
-                        code: WorkerErrorCode::CompletionFailure,
-                        message: format!("{}", err),
-                    })
-                    .unwrap()
-                })?;
-            Ok(CUnit {})
-        })
-    }
-
-    fn complete_activity_task(&self, hs: HsCallback<CUnit, CWorkerError>, proto: &[u8]) {
-        let worker = self.worker.as_ref().unwrap().clone();
-        let completion = ActivityTaskCompletion::decode(proto);
-        self.runtime.future_result_into_hs(hs, async move {
-            let completion = completion.map_err(|err| {
-                CWorkerError::c_repr_of(WorkerError {
-                    code: WorkerErrorCode::InvalidProto,
-                    message: format!("{}", err),
-                })
-                .unwrap()
-            })?;
-            worker
-                .complete_activity_task(completion)
-                .await
-                .map_err(|err| {
-                    CWorkerError::c_repr_of(WorkerError {
-                        code: WorkerErrorCode::CompletionFailure,
-                        message: format!("{}", err),
-                    })
-                    .unwrap()
-                })?;
-            Ok(CUnit {})
+                .map_err(|err| poll_error(err, "Poll failure: "))?;
+            Ok(byte_array(task.encode_to_vec()))
         })
     }
 
     fn poll_nexus_task(&self, hs: HsCallback<CArray<u8>, CWorkerError>) {
-        let worker = self.worker.as_ref().unwrap().clone();
-        self.runtime.future_result_into_hs(hs, async move {
-            let bytes = match worker.poll_nexus_task().await {
-                Ok(task) => Ok(task.encode_to_vec()),
-                Err(PollError::ShutDown) => Err(WorkerError {
-                    code: WorkerErrorCode::PollShutdownError,
-                    message: "Poll shutdown error".to_string(),
-                }),
-                Err(err) => Err(WorkerError {
-                    code: WorkerErrorCode::PollFailure,
-                    message: format!("Poll failure: {}", err),
-                }),
-            };
-            Ok(
-                CArray::c_repr_of(bytes.map_err(|err| CWorkerError::c_repr_of(err).unwrap())?)
-                    .unwrap(),
-            )
+        let worker = self.core_worker(WorkerErrorCode::PollShutdownError);
+        self.runtime.spawn_reporting(hs, async move {
+            let task = worker?
+                .poll_nexus_task()
+                .await
+                .map_err(|err| poll_error(err, "Poll failure: "))?;
+            Ok(byte_array(task.encode_to_vec()))
         })
     }
 
-    fn complete_nexus_task(&self, hs: HsCallback<CUnit, CWorkerError>, proto: &[u8]) {
-        let worker = self.worker.as_ref().unwrap().clone();
-        let completion = NexusTaskCompletion::decode(proto);
-        self.runtime.future_result_into_hs(hs, async move {
-            let completion = completion.map_err(|err| {
-                CWorkerError::c_repr_of(WorkerError {
-                    code: WorkerErrorCode::InvalidProto,
-                    message: format!("Invalid proto: {}", err),
-                })
-                .unwrap()
-            })?;
-            worker
+    fn complete_workflow_activation(
+        &self,
+        hs: HsCallback<CUnit, CWorkerError>,
+        proto: Result<Vec<u8>, WorkerError>,
+    ) {
+        let worker = self.core_worker(WorkerErrorCode::CompletionFailure);
+        let completion = proto.and_then(|proto| {
+            WorkflowActivationCompletion::decode(proto.as_slice()).map_err(|err| {
+                WorkerError::new(
+                    WorkerErrorCode::InvalidProto,
+                    format!("Invalid proto: {}", err),
+                )
+            })
+        });
+        self.runtime.spawn_reporting(hs, async move {
+            let completion = completion?;
+            worker?
+                .complete_workflow_activation(completion)
+                .await
+                .map_err(|err| {
+                    WorkerError::new(WorkerErrorCode::CompletionFailure, format!("{}", err))
+                })?;
+            Ok(CUnit {})
+        })
+    }
+
+    fn complete_activity_task(
+        &self,
+        hs: HsCallback<CUnit, CWorkerError>,
+        proto: Result<Vec<u8>, WorkerError>,
+    ) {
+        let worker = self.core_worker(WorkerErrorCode::CompletionFailure);
+        let completion = proto.and_then(|proto| {
+            ActivityTaskCompletion::decode(proto.as_slice())
+                .map_err(|err| WorkerError::new(WorkerErrorCode::InvalidProto, format!("{}", err)))
+        });
+        self.runtime.spawn_reporting(hs, async move {
+            let completion = completion?;
+            worker?
+                .complete_activity_task(completion)
+                .await
+                .map_err(|err| {
+                    WorkerError::new(WorkerErrorCode::CompletionFailure, format!("{}", err))
+                })?;
+            Ok(CUnit {})
+        })
+    }
+
+    fn complete_nexus_task(
+        &self,
+        hs: HsCallback<CUnit, CWorkerError>,
+        proto: Result<Vec<u8>, WorkerError>,
+    ) {
+        let worker = self.core_worker(WorkerErrorCode::CompletionFailure);
+        let completion = proto.and_then(|proto| {
+            NexusTaskCompletion::decode(proto.as_slice()).map_err(|err| {
+                WorkerError::new(
+                    WorkerErrorCode::InvalidProto,
+                    format!("Invalid proto: {}", err),
+                )
+            })
+        });
+        self.runtime.spawn_reporting(hs, async move {
+            let completion = completion?;
+            worker?
                 .complete_nexus_task(completion)
                 .await
                 .map_err(|err| {
-                    CWorkerError::c_repr_of(WorkerError {
-                        code: WorkerErrorCode::CompletionFailure,
-                        message: format!("{}", err),
-                    })
-                    .unwrap()
+                    WorkerError::new(WorkerErrorCode::CompletionFailure, format!("{}", err))
                 })?;
             Ok(CUnit {})
         })
@@ -974,11 +1018,11 @@ impl WorkerRef {
     }
 
     fn request_workflow_eviction(&self, run_id: &str) {
-        enter_sync!(self.runtime);
-        self.worker
-            .as_ref()
-            .unwrap()
-            .request_workflow_eviction(run_id);
+        // There is nothing to evict once finalization has taken the worker.
+        if let Some(worker) = &self.worker {
+            enter_sync!(self.runtime);
+            worker.request_workflow_eviction(run_id);
+        }
     }
 
     fn initiate_shutdown(&self) {
@@ -990,17 +1034,14 @@ impl WorkerRef {
     }
 
     fn finalize_shutdown(&mut self, hs: HsCallback<CUnit, CWorkerError>) {
-        let Some(core_worker) = self.worker.take() else {
-            self.runtime.future_result_into_hs(hs, async {
-                Err(CWorkerError::c_repr_of(WorkerError {
-                    code: WorkerErrorCode::SDKError,
-                    message: "Worker finalization has already started".to_string(),
-                })
-                .unwrap())
-            });
-            return;
-        };
-        self.runtime.future_result_into_hs(hs, async move {
+        let core_worker = self.worker.take();
+        self.runtime.spawn_reporting(hs, async move {
+            let Some(core_worker) = core_worker else {
+                return Err(WorkerError::new(
+                    WorkerErrorCode::SDKError,
+                    "Worker finalization has already started",
+                ));
+            };
             // An interrupted Haskell wait does not cancel its Tokio task. Wait
             // for Core shutdown before unwrapping so any outstanding poll or
             // completion task can finish and release its worker reference.
@@ -1010,14 +1051,13 @@ impl WorkerRef {
                     worker.finalize_shutdown().await;
                     Ok(CUnit {})
                 }
-                Err(arc) => Err(CWorkerError::c_repr_of(WorkerError {
-                    code: WorkerErrorCode::SDKError,
-                    message: format!(
+                Err(arc) => Err(WorkerError::new(
+                    WorkerErrorCode::SDKError,
+                    format!(
                         "Cannot finalize, expected 1 reference, got {}",
                         Arc::strong_count(&arc)
                     ),
-                })
-                .unwrap()),
+                )),
             }
         })
     }
@@ -1043,16 +1083,13 @@ pub unsafe extern "C" fn hs_temporal_validate_worker(
         result_slot,
     };
 
-    let w = worker.worker.as_ref().unwrap().clone();
-    worker.runtime.future_result_into_hs(hs, async move {
-        let result = w.validate().await;
-        match result {
-            Ok(()) => Ok(CUnit {}),
-            Err(err) => Err(CWorkerValidationError::c_repr_of(FormattedError {
-                message: format!("{}", err),
-            })
-            .unwrap()),
-        }
+    let w = worker.core_worker(WorkerErrorCode::SDKError);
+    worker.runtime.spawn_reporting(hs, async move {
+        w.map_err(|err| err.message)?
+            .validate()
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(CUnit {})
     })
 }
 
@@ -1114,8 +1151,7 @@ pub unsafe extern "C" fn hs_temporal_worker_complete_workflow_activation(
     result_slot: *mut *mut CUnit,
 ) {
     let worker = unsafe { &*worker };
-    let proto: &CArray<u8> = unsafe { CArray::raw_borrow(proto).unwrap() };
-    let proto: &[u8] = &proto.as_rust().unwrap().clone();
+    let proto = unsafe { read_bytes(proto, "completion", WorkerErrorCode::InvalidProto) };
     let hs = HsCallback {
         mvar,
         cap,
@@ -1139,8 +1175,7 @@ pub unsafe extern "C" fn hs_temporal_worker_complete_activity_task(
     result_slot: *mut *mut CUnit,
 ) {
     let worker = unsafe { &*worker };
-    let proto: &CArray<u8> = unsafe { CArray::raw_borrow(proto).unwrap() };
-    let proto: &[u8] = &proto.as_rust().unwrap().clone();
+    let proto = unsafe { read_bytes(proto, "completion", WorkerErrorCode::InvalidProto) };
     let hs = HsCallback {
         mvar,
         cap,
@@ -1186,8 +1221,7 @@ pub unsafe extern "C" fn hs_temporal_worker_complete_nexus_task(
     result_slot: *mut *mut CUnit,
 ) {
     let worker = unsafe { &*worker };
-    let proto: &CArray<u8> = unsafe { CArray::raw_borrow(proto).unwrap() };
-    let proto: &[u8] = &proto.as_rust().unwrap().clone();
+    let proto = unsafe { read_bytes(proto, "completion", WorkerErrorCode::InvalidProto) };
     let hs = HsCallback {
         mvar,
         cap,
@@ -1209,21 +1243,17 @@ pub unsafe extern "C" fn hs_temporal_worker_record_activity_heartbeat(
     result_slot: *mut *mut CUnit,
 ) {
     let worker = unsafe { &*worker };
-    let proto: &CArray<u8> = unsafe { CArray::raw_borrow(proto).unwrap() };
-    let proto: &[u8] = &proto.as_rust().unwrap().clone();
-    let result = worker.record_activity_heartbeat(proto);
+    let result = unsafe { read_bytes(proto, "heartbeat", WorkerErrorCode::InvalidProto) }
+        .and_then(|proto| worker.record_activity_heartbeat(&proto));
     match result {
         Ok(_) => unsafe {
             *error_slot = std::ptr::null_mut();
             *result_slot = std::ptr::null_mut();
         },
-        Err(err) => {
-            let err = CWorkerError::c_repr_of(err).unwrap();
-            unsafe {
-                *error_slot = err.into_raw_pointer_mut();
-                *result_slot = std::ptr::null_mut();
-            }
-        }
+        Err(err) => unsafe {
+            *error_slot = CWorkerError::from(err).into_raw_pointer_mut();
+            *result_slot = std::ptr::null_mut();
+        },
     }
 }
 
@@ -1237,10 +1267,14 @@ pub unsafe extern "C" fn hs_temporal_worker_request_workflow_eviction(
     run_id: *const CArray<u8>,
 ) {
     let worker = unsafe { &*worker };
-    let run_id: &CArray<u8> = unsafe { CArray::raw_borrow(run_id).unwrap() };
-    let run_id: &[u8] = &run_id.as_rust().unwrap().clone();
-    let run_id: &str = unsafe { str::from_utf8_unchecked(run_id) };
-    worker.request_workflow_eviction(run_id)
+    // This call has no error result. Run IDs are UTF-8 strings that Core
+    // issued, so a missing or invalid one cannot match a cached run.
+    let Ok(run_id) = (unsafe { copy_byte_array(run_id, "run ID") }) else {
+        return;
+    };
+    if let Ok(run_id) = str::from_utf8(&run_id) {
+        worker.request_workflow_eviction(run_id)
+    }
 }
 
 // TODO: [publish-crate]
@@ -1296,37 +1330,40 @@ impl HistoryPusher {
 impl HistoryPusher {
     fn push_history(
         &self,
-        workflow_id: &str,
-        history_proto: &[u8],
+        workflow_id: Result<String, WorkerError>,
+        history_proto: Result<Vec<u8>, WorkerError>,
         hs: HsCallback<CUnit, CWorkerError>,
     ) {
-        let history = History::decode(history_proto).map_err(|err| WorkerError {
-            code: WorkerErrorCode::InvalidProto,
-            message: format!("Invalid proto: {}", err),
+        let history = history_proto.and_then(|proto| {
+            History::decode(proto.as_slice()).map_err(|err| WorkerError {
+                code: WorkerErrorCode::InvalidProto,
+                message: format!("Invalid proto: {}", err),
+            })
         });
         self.send_history(workflow_id, history, hs)
     }
 
     fn push_history_json(
         &self,
-        workflow_id: &str,
-        history_json: &[u8],
+        workflow_id: Result<String, WorkerError>,
+        history_json: Result<Vec<u8>, WorkerError>,
         hs: HsCallback<CUnit, CWorkerError>,
     ) {
-        let history = serde_json::from_slice::<History>(history_json).map_err(|err| WorkerError {
-            code: WorkerErrorCode::InvalidProto,
-            message: format!("Invalid history JSON: {}", err),
+        let history = history_json.and_then(|json| {
+            serde_json::from_slice::<History>(&json).map_err(|err| WorkerError {
+                code: WorkerErrorCode::InvalidProto,
+                message: format!("Invalid history JSON: {}", err),
+            })
         });
         self.send_history(workflow_id, history, hs)
     }
 
     fn send_history(
         &self,
-        workflow_id: &str,
+        workflow_id: Result<String, WorkerError>,
         history: Result<History, WorkerError>,
         hs: HsCallback<CUnit, CWorkerError>,
     ) {
-        let wfid = workflow_id.to_string();
         let tx = if let Some(tx) = self.tx.as_ref() {
             Ok(tx.clone())
         } else {
@@ -1335,19 +1372,16 @@ impl HistoryPusher {
                 message: "Replay worker is no longer accepting new histories".to_string(),
             })
         };
-        self.runtime.future_result_into_hs(hs, async move {
-            let history = history.map_err(|err| CWorkerError::c_repr_of(err).unwrap())?;
-            let tx = tx.map_err(|err| CWorkerError::c_repr_of(err).unwrap())?;
-
-            tx.send(HistoryForReplay::new(history, wfid))
+        self.runtime.spawn_reporting(hs, async move {
+            let wfid = workflow_id?;
+            let history = history?;
+            tx?.send(HistoryForReplay::new(history, wfid))
                 .await
                 .map_err(|_| {
-                    CWorkerError::c_repr_of(WorkerError {
-                        code: WorkerErrorCode::SDKError,
-                        message: "Channel for history replay was dropped, this is an SDK bug."
-                            .to_string(),
-                    })
-                    .unwrap()
+                    WorkerError::new(
+                        WorkerErrorCode::SDKError,
+                        "Channel for history replay was dropped, this is an SDK bug.",
+                    )
                 })?;
             Ok(CUnit {})
         })
@@ -1356,6 +1390,21 @@ impl HistoryPusher {
     fn close(&mut self) {
         self.tx.take();
     }
+}
+
+/// Read a workflow ID, which Haskell passes as arbitrary bytes.
+///
+/// # Safety
+///
+/// See [runtime::copy_byte_array].
+unsafe fn read_workflow_id(workflow_id: *const CArray<u8>) -> Result<String, WorkerError> {
+    let bytes = unsafe { read_bytes(workflow_id, "workflow ID", WorkerErrorCode::InvalidProto) }?;
+    String::from_utf8(bytes).map_err(|err| {
+        WorkerError::new(
+            WorkerErrorCode::InvalidProto,
+            format!("Workflow ID is not valid UTF-8: {err}"),
+        )
+    })
 }
 
 // TODO: [publish-crate]
@@ -1373,11 +1422,9 @@ pub unsafe extern "C" fn hs_temporal_history_pusher_push_history(
     result_slot: *mut *mut CUnit,
 ) {
     let history_pusher = unsafe { &mut *history_pusher };
-    let workflow_id: &CArray<u8> = unsafe { CArray::raw_borrow(workflow_id).unwrap() };
-    let workflow_id = workflow_id.as_rust().unwrap().clone();
-    let workflow_id: &str = unsafe { str::from_utf8_unchecked(&workflow_id) };
-    let history_proto: &CArray<u8> = unsafe { CArray::raw_borrow(history_proto).unwrap() };
-    let history_proto: &[u8] = &history_proto.as_rust().unwrap().clone();
+    let workflow_id = unsafe { read_workflow_id(workflow_id) };
+    let history_proto =
+        unsafe { read_bytes(history_proto, "history", WorkerErrorCode::InvalidProto) };
     history_pusher.push_history(
         workflow_id,
         history_proto,
@@ -1405,11 +1452,9 @@ pub unsafe extern "C" fn hs_temporal_history_pusher_push_history_json(
     result_slot: *mut *mut CUnit,
 ) {
     let history_pusher = unsafe { &mut *history_pusher };
-    let workflow_id: &CArray<u8> = unsafe { CArray::raw_borrow(workflow_id).unwrap() };
-    let workflow_id = workflow_id.as_rust().unwrap().clone();
-    let workflow_id: &str = unsafe { str::from_utf8_unchecked(&workflow_id) };
-    let history_json: &CArray<u8> = unsafe { CArray::raw_borrow(history_json).unwrap() };
-    let history_json: &[u8] = &history_json.as_rust().unwrap().clone();
+    let workflow_id = unsafe { read_workflow_id(workflow_id) };
+    let history_json =
+        unsafe { read_bytes(history_json, "history JSON", WorkerErrorCode::InvalidProto) };
     history_pusher.push_history_json(
         workflow_id,
         history_json,
@@ -1438,28 +1483,16 @@ pub unsafe extern "C" fn hs_temporal_history_proto_to_json(
     result_slot: *mut *mut CArray<u8>,
     error_slot: *mut *mut CArray<u8>,
 ) {
-    let history_proto: &CArray<u8> = unsafe { CArray::raw_borrow(history_proto).unwrap() };
-    let history_proto_bytes: Vec<u8> = history_proto.as_rust().unwrap().clone();
-
-    match History::decode(history_proto_bytes.as_slice()) {
-        Ok(history) => match serde_json::to_vec(&history) {
-            Ok(json_bytes) => unsafe {
-                *result_slot = CArray::c_repr_of(json_bytes)
-                    .unwrap()
-                    .into_raw_pointer_mut();
-            },
-            Err(err) => unsafe {
-                *error_slot =
-                    CArray::c_repr_of(format!("JSON serialization failed: {}", err).into_bytes())
-                        .unwrap()
-                        .into_raw_pointer_mut();
-            },
+    let json = unsafe { copy_byte_array(history_proto, "history") }.and_then(|bytes| {
+        let history = History::decode(bytes.as_slice())
+            .map_err(|err| format!("Proto decode failed: {}", err))?;
+        serde_json::to_vec(&history).map_err(|err| format!("JSON serialization failed: {}", err))
+    });
+    match json {
+        Ok(json_bytes) => unsafe {
+            *result_slot = byte_array(json_bytes).into_raw_pointer_mut();
         },
-        Err(err) => unsafe {
-            *error_slot = CArray::c_repr_of(format!("Proto decode failed: {}", err).into_bytes())
-                .unwrap()
-                .into_raw_pointer_mut();
-        },
+        Err(message) => unsafe { runtime::write_error_slot(error_slot, message) },
     }
 }
 
@@ -1492,7 +1525,39 @@ pub unsafe extern "C" fn hs_temporal_history_pusher_drop(history_pusher: *mut Hi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::test_support::{call_bridge, new_test_runtime};
     use serde_json::json;
+    use temporalio_common::worker::{
+        ActivitySlotKind, LocalActivitySlotKind, NexusSlotKind, WorkflowSlotKind,
+    };
+
+    fn full_worker_config() -> serde_json::Value {
+        json!({
+            "namespace": "ns",
+            "task_queue": "tq",
+            "build_id": "build",
+            "client_identity_override": "identity",
+            "max_cached_workflows": 7,
+            "tuner": null,
+            "max_outstanding_workflow_tasks": 11,
+            "max_outstanding_activities": 12,
+            "max_outstanding_local_activities": 13,
+            "max_outstanding_nexus_tasks": 14,
+            "max_concurrent_workflow_task_polls": 3,
+            "max_concurrent_activity_task_polls": 4,
+            "max_concurrent_nexus_task_polls": 6,
+            "nonsticky_to_sticky_poll_ratio": 0.5,
+            "sticky_queue_schedule_to_start_timeout_millis": 1001,
+            "max_heartbeat_throttle_interval_millis": 1002,
+            "default_heartbeat_throttle_interval_millis": 1003,
+            "max_task_queue_activities_per_second": 2.5,
+            "max_worker_activities_per_second": 3.5,
+            "graceful_shutdown_period_millis": 1004,
+            "nondeterminism_as_workflow_fail": true,
+            "nondeterminism_as_workflow_fail_for_types": ["WfA", "WfB"],
+            "no_remote_activities": true
+        })
+    }
 
     fn full_tuner_config() -> serde_json::Value {
         json!({
@@ -1509,7 +1574,7 @@ mod tests {
                 "maximum_slots": null,
                 "ramp_throttle_ms": null
             },
-            "nexus_slot_supplier": null,
+            "nexus_slot_supplier": {"type": "fixed_size", "slots": 9},
             "resource_based_tuner_options": {
                 "target_memory_usage": 0.6,
                 "target_cpu_usage": 0.8
@@ -1521,11 +1586,376 @@ mod tests {
         serde_json::from_value(json).unwrap()
     }
 
+    fn core_config(
+        json: serde_json::Value,
+    ) -> Result<temporalio_sdk_core::WorkerConfig, WorkerError> {
+        parse_worker_config(json.to_string().as_bytes())?.try_into()
+    }
+
+    fn debug<T: std::fmt::Debug>(value: T) -> String {
+        format!("{value:?}")
+    }
+
     #[test]
     fn resource_based_tuner_uses_both_targets() {
         let opts = TunerHolderOptions::try_from(&tuner_config(full_tuner_config())).unwrap();
         let resource = opts.resource_based_options.unwrap();
         assert_eq!(resource.target_mem_usage, 0.6);
         assert_eq!(resource.target_cpu_usage, 0.8);
+    }
+
+    #[test]
+    fn tuner_slot_options_match_the_config() {
+        let opts = TunerHolderOptions::try_from(&tuner_config(full_tuner_config())).unwrap();
+        assert_eq!(
+            debug(opts.workflow_slot_options),
+            debug(Some(SlotSupplierOptions::<WorkflowSlotKind>::FixedSize {
+                slots: 5
+            }))
+        );
+        assert_eq!(
+            debug(opts.activity_slot_options),
+            debug(Some(
+                SlotSupplierOptions::<ActivitySlotKind>::ResourceBased(ResourceSlotOptions::new(
+                    2,
+                    20,
+                    Duration::from_millis(30)
+                ))
+            ))
+        );
+        assert_eq!(
+            debug(opts.local_activity_slot_options),
+            debug(Some(
+                SlotSupplierOptions::<LocalActivitySlotKind>::ResourceBased(
+                    ResourceSlotOptions::new(1, 10_000, Duration::from_millis(50))
+                )
+            ))
+        );
+        assert_eq!(
+            debug(opts.nexus_slot_options),
+            debug(Some(SlotSupplierOptions::<NexusSlotKind>::FixedSize {
+                slots: 9
+            }))
+        );
+    }
+
+    #[test]
+    fn resource_based_supplier_requires_tuner_options() {
+        let mut config = full_tuner_config();
+        config["resource_based_tuner_options"] = json!(null);
+        let err = TunerHolder::try_from(&tuner_config(config)).err().unwrap();
+        assert!(matches!(err.code, WorkerErrorCode::InvalidWorkerConfig));
+        assert!(
+            err.message.contains("resource_based_tuner_options"),
+            "{}",
+            err.message
+        );
+    }
+
+    unsafe extern "C" fn reserve(_: *const u8, _: usize, _: *mut SlotReserveCompletion) {}
+    unsafe extern "C" fn try_reserve(_: *const u8, _: usize) -> i32 {
+        0
+    }
+    unsafe extern "C" fn notify(_: *const u8, _: usize) {}
+
+    #[test]
+    fn custom_slot_supplier_accepts_a_valid_handle() {
+        let inner = HaskellSlotSupplierInner {
+            reserve_fn: reserve,
+            try_reserve_fn: try_reserve,
+            mark_used_fn: notify,
+            release_fn: notify,
+        };
+        let config = SlotSupplierConfig::Custom {
+            handle: &inner as *const HaskellSlotSupplierInner as u64,
+        };
+        let opts = SlotSupplierOptions::<NexusSlotKind>::try_from(&config).unwrap();
+        assert!(matches!(opts, SlotSupplierOptions::Custom(_)));
+    }
+
+    #[test]
+    fn custom_slot_supplier_handle_must_not_be_null() {
+        let mut config = full_tuner_config();
+        config["nexus_slot_supplier"] = json!({"type": "custom", "handle": 0});
+        let err = TunerHolderOptions::try_from(&tuner_config(config))
+            .err()
+            .unwrap();
+        assert!(matches!(err.code, WorkerErrorCode::InvalidWorkerConfig));
+        assert_eq!(err.message, "custom slot supplier handle is null");
+    }
+
+    #[test]
+    fn worker_config_reaches_core_config() {
+        let config = core_config(full_worker_config()).unwrap();
+        assert_eq!(config.namespace, "ns");
+        assert_eq!(config.task_queue, "tq");
+        assert!(matches!(
+            config.versioning_strategy,
+            WorkerVersioningStrategy::None { ref build_id } if build_id == "build"
+        ));
+        assert_eq!(config.client_identity_override.as_deref(), Some("identity"));
+        assert_eq!(config.max_cached_workflows, 7);
+
+        let tuner = config.tuner.as_ref().unwrap();
+        assert_eq!(
+            tuner.workflow_task_slot_supplier().available_slots(),
+            Some(11)
+        );
+        assert_eq!(
+            tuner.activity_task_slot_supplier().available_slots(),
+            Some(12)
+        );
+        assert_eq!(
+            tuner.local_activity_slot_supplier().available_slots(),
+            Some(13)
+        );
+        assert_eq!(tuner.nexus_task_slot_supplier().available_slots(), Some(14));
+
+        assert_eq!(
+            config.workflow_task_poller_behavior,
+            PollerBehavior::SimpleMaximum(3)
+        );
+        assert_eq!(
+            config.activity_task_poller_behavior,
+            PollerBehavior::SimpleMaximum(4)
+        );
+        assert_eq!(
+            config.nexus_task_poller_behavior,
+            PollerBehavior::SimpleMaximum(6)
+        );
+        assert_eq!(config.nonsticky_to_sticky_poll_ratio, 0.5);
+        assert_eq!(
+            config.sticky_queue_schedule_to_start_timeout,
+            Duration::from_millis(1001)
+        );
+        assert_eq!(
+            config.max_heartbeat_throttle_interval,
+            Duration::from_millis(1002)
+        );
+        assert_eq!(
+            config.default_heartbeat_throttle_interval,
+            Duration::from_millis(1003)
+        );
+        assert_eq!(config.max_task_queue_activities_per_second, Some(2.5));
+        assert_eq!(config.max_worker_activities_per_second, Some(3.5));
+        assert_eq!(
+            config.graceful_shutdown_period,
+            Some(Duration::from_millis(1004))
+        );
+        let nondeterminism = HashSet::from([WorkflowErrorType::Nondeterminism]);
+        assert_eq!(config.workflow_failure_errors, nondeterminism);
+        assert_eq!(
+            config.workflow_types_to_failure_errors,
+            HashMap::from([
+                ("WfA".to_string(), nondeterminism.clone()),
+                ("WfB".to_string(), nondeterminism.clone()),
+            ])
+        );
+        assert_eq!(
+            config.task_types,
+            temporalio_common::worker::WorkerTaskTypes {
+                enable_workflows: true,
+                enable_local_activities: true,
+                enable_remote_activities: false,
+                enable_nexus: true,
+            }
+        );
+    }
+
+    #[test]
+    fn worker_config_uses_defaults_for_absent_optional_values() {
+        let mut json = full_worker_config();
+        json["client_identity_override"] = json!(null);
+        json["max_concurrent_nexus_task_polls"] = json!(null);
+        json["max_task_queue_activities_per_second"] = json!(null);
+        json["max_worker_activities_per_second"] = json!(null);
+        json["nondeterminism_as_workflow_fail"] = json!(false);
+        json["nondeterminism_as_workflow_fail_for_types"] = json!([]);
+        json["no_remote_activities"] = json!(false);
+        let config = core_config(json).unwrap();
+        assert_eq!(config.client_identity_override, None);
+        assert_eq!(
+            config.nexus_task_poller_behavior,
+            PollerBehavior::SimpleMaximum(5)
+        );
+        assert_eq!(config.max_task_queue_activities_per_second, None);
+        assert_eq!(config.max_worker_activities_per_second, None);
+        assert!(config.workflow_failure_errors.is_empty());
+        assert!(config.workflow_types_to_failure_errors.is_empty());
+        assert!(config.task_types.enable_remote_activities);
+    }
+
+    #[test]
+    fn worker_config_tuner_takes_priority_over_slot_limits() {
+        let mut json = full_worker_config();
+        json["tuner"] = json!({
+            "workflow_slot_supplier": {"type": "fixed_size", "slots": 21},
+            "activity_slot_supplier": null,
+            "local_activity_slot_supplier": null,
+            "nexus_slot_supplier": null,
+            "resource_based_tuner_options": null
+        });
+        let config = core_config(json).unwrap();
+        let tuner = config.tuner.as_ref().unwrap();
+        assert_eq!(
+            tuner.workflow_task_slot_supplier().available_slots(),
+            Some(21)
+        );
+    }
+
+    #[test]
+    fn worker_config_rejects_unknown_fields() {
+        let mut with_tuner = full_worker_config();
+        with_tuner["tuner"] = full_tuner_config();
+        for pointer in [
+            "",
+            "/tuner",
+            "/tuner/workflow_slot_supplier",
+            "/tuner/activity_slot_supplier",
+            "/tuner/resource_based_tuner_options",
+        ] {
+            let mut json = with_tuner.clone();
+            json.pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("unexpected".into(), json!(1));
+            let err = parse_worker_config(json.to_string().as_bytes())
+                .err()
+                .unwrap();
+            assert!(matches!(err.code, WorkerErrorCode::InvalidWorkerConfig));
+            assert!(
+                err.message.contains("unknown field `unexpected`"),
+                "{pointer}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn new_worker_reports_bad_input_instead_of_panicking() {
+        let config = byte_array(full_worker_config().to_string().into_bytes());
+        let mut worker: *mut WorkerRef = std::ptr::null_mut();
+        let mut error: *mut CWorkerError = std::ptr::null_mut();
+        unsafe { hs_temporal_new_worker(std::ptr::null_mut(), &config, &mut worker, &mut error) };
+        assert!(worker.is_null());
+        let error: WorkerError = unsafe { CWorkerError::from_raw_pointer_mut(error) }
+            .unwrap()
+            .as_rust()
+            .unwrap();
+        assert!(matches!(error.code, WorkerErrorCode::SDKError));
+        assert_eq!(error.message, "client is null");
+    }
+
+    fn new_replay_worker_from(
+        runtime: &mut runtime::RuntimeRef,
+        config: *const CArray<u8>,
+    ) -> Result<(WorkerRef, HistoryPusher), WorkerError> {
+        let mut worker: *mut WorkerRef = std::ptr::null_mut();
+        let mut pusher: *mut HistoryPusher = std::ptr::null_mut();
+        let mut error: *mut CWorkerError = std::ptr::null_mut();
+        unsafe {
+            hs_temporal_new_replay_worker(runtime, config, &mut worker, &mut pusher, &mut error)
+        };
+        if error.is_null() {
+            Ok(unsafe { (*Box::from_raw(worker), *Box::from_raw(pusher)) })
+        } else {
+            Err(unsafe { CWorkerError::from_raw_pointer_mut(error) }
+                .unwrap()
+                .as_rust()
+                .unwrap())
+        }
+    }
+
+    #[test]
+    fn new_replay_worker_reports_invalid_config() {
+        let mut runtime = new_test_runtime();
+        let config = byte_array(b"{\"namespace\":1}".to_vec());
+        let err = new_replay_worker_from(&mut runtime, &config).err().unwrap();
+        assert!(matches!(err.code, WorkerErrorCode::InvalidWorkerConfig));
+        assert!(err.message.starts_with("Invalid worker config"));
+
+        let err = new_replay_worker_from(&mut runtime, std::ptr::null())
+            .err()
+            .unwrap();
+        assert!(matches!(err.code, WorkerErrorCode::InvalidWorkerConfig));
+        assert_eq!(err.message, "worker config pointer is null");
+    }
+
+    #[test]
+    fn calls_after_finalization_report_errors() {
+        let runtime = new_test_runtime();
+        let mut worker = WorkerRef {
+            worker: None,
+            runtime: runtime.runtime.clone(),
+        };
+
+        let result: Result<CArray<u8>, CWorkerError> =
+            call_bridge(|mvar, cap, error_slot, result_slot| {
+                worker.poll_workflow_activation(HsCallback {
+                    cap,
+                    mvar,
+                    result_slot,
+                    error_slot,
+                })
+            });
+        let err: WorkerError = result.err().unwrap().as_rust().unwrap();
+        assert!(matches!(err.code, WorkerErrorCode::PollShutdownError));
+
+        let result: Result<CUnit, CWorkerError> =
+            call_bridge(|mvar, cap, error_slot, result_slot| {
+                worker.complete_activity_task(
+                    HsCallback {
+                        cap,
+                        mvar,
+                        result_slot,
+                        error_slot,
+                    },
+                    Ok(vec![]),
+                )
+            });
+        let err: WorkerError = result.err().unwrap().as_rust().unwrap();
+        assert!(matches!(err.code, WorkerErrorCode::CompletionFailure));
+
+        let result: Result<CUnit, CWorkerValidationError> =
+            call_bridge(|mvar, cap, error_slot, result_slot| unsafe {
+                hs_temporal_validate_worker(&mut worker, mvar, cap, error_slot, result_slot)
+            });
+        let err: FormattedError = result.err().unwrap().as_rust().unwrap();
+        assert_eq!(err.message, "Worker finalization has already started");
+
+        // Eviction has no error result; it must not panic.
+        worker.request_workflow_eviction("run");
+    }
+
+    #[test]
+    fn push_history_rejects_a_non_utf8_workflow_id() {
+        let mut runtime = new_test_runtime();
+        let config = byte_array(full_worker_config().to_string().into_bytes());
+        let (_worker, mut pusher) = new_replay_worker_from(&mut runtime, &config).unwrap();
+        let workflow_id = byte_array(vec![0xff, 0xfe]);
+        let history = byte_array(vec![]);
+        let result: Result<CUnit, CWorkerError> =
+            call_bridge(|mvar, cap, error_slot, result_slot| unsafe {
+                hs_temporal_history_pusher_push_history(
+                    &mut pusher,
+                    &workflow_id,
+                    &history,
+                    mvar,
+                    cap,
+                    error_slot,
+                    result_slot,
+                )
+            });
+        let err: WorkerError = result.err().unwrap().as_rust().unwrap();
+        assert!(matches!(err.code, WorkerErrorCode::InvalidProto));
+        assert!(err.message.starts_with("Workflow ID is not valid UTF-8"));
+    }
+
+    #[test]
+    fn worker_error_conversion_tolerates_nul_bytes() {
+        let err = CWorkerError::from(WorkerError::new(WorkerErrorCode::SDKError, "a\0b"));
+        let err: WorkerError = err.as_rust().unwrap();
+        assert_eq!(err.message, "a\u{FFFD}b");
     }
 }
