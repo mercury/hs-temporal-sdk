@@ -41,7 +41,7 @@ import UnliftIO
 data ActivityWorker env = ActivityWorker
   { activityEnv :: {-# UNPACK #-} !(IORef env)
   , definitions :: {-# UNPACK #-} !(HashMap Text (ActivityDefinition env))
-  , runningActivities :: {-# UNPACK #-} !(StmMap.Map TaskToken (Async ()))
+  , runningActivities :: {-# UNPACK #-} !(StmMap.Map TaskToken (Async (Either String Payload)))
   , workerCore :: {-# UNPACK #-} !(Core.Worker 'Core.Real)
   , activityInboundInterceptors :: {-# UNPACK #-} !(ActivityInboundInterceptor env)
   , activityOutboundInterceptors :: {-# UNPACK #-} !(ActivityOutboundInterceptor env)
@@ -198,29 +198,23 @@ applyActivityTaskStart _tsk tt msg = do
           args
           info.headerFields
           info
-    -- We mask here to ensure that the activity is definitely registered
-    -- before we start running it. This is important because we need to be able to cancel
-    -- it later if the orchestrator requests it.
+    -- Only the activity body is cancellable by Core. A cancel may already
+    -- hold its handle when the body finishes and result reporting starts.
     mask_ $ do
-      finished <- newTVarIO False
-      runningActivity <- asyncLabelledWithUnmask (T.unpack $ T.concat ["temporal/worker/activity/start/", Core.namespace c, "/", Core.taskQueue c]) $ \unmask -> do
-        -- The activity /must/ be run in an unmasked context, so it can receive
-        -- exceptions and run finalizers during worker shutdown.
-        --
-        -- Install the handler before unmasking: a cancellation (e.g. 'WorkerShutdown')
-        -- may already be pending by the time this thread first runs, and it is
-        -- delivered at the unmask boundary. If 'trySyncOrAsync' were installed inside
-        -- 'unmask', that pending exception would escape the handler, fail this 'Async',
-        -- and be re-raised in the activity poll loop via 'link'.
-        (ef :: Either SomeException (Either String Payload)) <- UnliftIO.trySyncOrAsync . unmask . liftIO $
+      runningActivity <- liftIO $ asyncLabelledWithUnmask (T.unpack $ T.concat ["temporal/worker/activity/start/", Core.namespace c, "/", Core.taskQueue c]) $ \unmask ->
+        unmask $
           w.activityInboundInterceptors.executeActivity env input $ \env' input' ->
-            ( case HashMap.lookup info.activityType w.definitions of
-                Nothing -> throwIO $ RuntimeError ("Activity type not found: " <> T.unpack info.activityType)
-                Just ActivityDefinition {..} ->
-                  runReaderT (unActivity $ activityRun input') (actEnv env')
-            )
-              `finally` atomically (writeTVar finished True *> StmMap.delete tt w.runningActivities)
-        completionMsg <- case ef >>= first (toException . ValueError) of
+            case HashMap.lookup info.activityType w.definitions of
+              Nothing -> throwIO $ RuntimeError ("Activity type not found: " <> T.unpack info.activityType)
+              Just ActivityDefinition {..} ->
+                runReaderT (unActivity $ activityRun input') (actEnv env')
+      atomically $ StmMap.insert runningActivity tt w.runningActivities
+      reportResult <- async $ do
+        activityResult <- atomically $ do
+          result <- waitCatchSTM runningActivity
+          StmMap.delete tt w.runningActivities
+          pure result
+        completionMsg <- case activityResult >>= first (toException . ValueError) of
           Left err@(SomeException _wrappedErr) -> do
             Logging.logDebug (T.pack (show err))
             let appFailure = mkApplicationFailure err w.activityErrorConverters
@@ -233,15 +227,15 @@ applyActivityTaskStart _tsk tt msg = do
                     defMessage
                       & AR.cancelled
                         .~ ( defMessage
-                              & AR.failure
-                                .~ ( defMessage
-                                      & F.message .~ "Activity cancelled"
-                                      & F.canceledFailureInfo
-                                        .~ ( defMessage
-                                              -- FIXME: provide some details if we have them
-                                              & F.details .~ defMessage
-                                           )
-                                   )
+                               & AR.failure
+                                 .~ ( defMessage
+                                        & F.message .~ "Activity cancelled"
+                                        & F.canceledFailureInfo
+                                          .~ ( defMessage
+                                                 -- FIXME: provide some details if we have them
+                                                 & F.details .~ defMessage
+                                             )
+                                    )
                            )
                   Nothing ->
                     defMessage
@@ -255,8 +249,8 @@ applyActivityTaskStart _tsk tt msg = do
                 & C.taskToken .~ rawTaskToken tt
                 & C.result
                   .~ ( defMessage
-                        & AR.completed
-                          .~ (defMessage & AR.result .~ convertToProtoPayload ok')
+                         & AR.completed
+                           .~ (defMessage & AR.result .~ convertToProtoPayload ok')
                      )
         Logging.logDebug ("Activity completion message: " <> T.pack (show completionMsg))
         Logging.logInfo $
@@ -288,17 +282,9 @@ applyActivityTaskStart _tsk tt msg = do
           Left err -> throwIO err
           Right _ -> pure ()
 
-      -- Register the running activity /unless/ it finished asynchronously &
-      -- deregistered itself before we even got here.
-      atomically $ do
-        alreadyFinished <- readTVar finished
-        unless alreadyFinished $ StmMap.insert runningActivity tt w.runningActivities
-      -- We should only be throwing this exception if the activity has a logical error
-      -- that is an internal error to the Temporal worker. If the activity throws an
-      -- exception, that should be caught and fed to completeActivityTask.
-      --
-      -- We use link here to kill the worker thread if the activity throws an exception.
-      link runningActivity
+      -- Activity exceptions become task results. A failure reporting that result
+      -- is a worker error and must reach the poll loop.
+      link reportResult
   where
     statusFromCompletion :: Core.ActivityTaskCompletion -> Text
     statusFromCompletion completionMsg = case completionMsg ^. C.maybe'result of
@@ -324,5 +310,4 @@ applyActivityTaskCancel tt msg = do
         AT.WORKER_SHUTDOWN -> WorkerShutdown
         -- TODO: PAUSED and RESET need dedicated ActivityCancelReason constructors (follow-up)
         _ -> UnknownCancellationReason
-  forM_ running $ \a ->
-    cancelWith a cancelReason `finally` atomically (StmMap.delete tt w.runningActivities)
+  forM_ running $ \a -> cancelWith a cancelReason
