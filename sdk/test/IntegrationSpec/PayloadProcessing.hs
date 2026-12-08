@@ -2,8 +2,8 @@
 
 module IntegrationSpec.PayloadProcessing (spec) where
 
-import Control.Concurrent (myThreadId, threadDelay)
-import Control.Concurrent.MVar.Extra (newBarrier, waitBarrier)
+import Control.Concurrent (myThreadId, threadDelay, throwTo)
+import Control.Concurrent.MVar.Extra (newBarrier, signalBarrier, waitBarrier)
 import Control.Exception (SomeException)
 import Control.Monad (when)
 import qualified Control.Monad.Catch as Catch
@@ -21,6 +21,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import Temporal.Activity (Activity, ProvidedActivity (reference), provideActivity)
 import qualified Temporal.Client as C
 import Temporal.Duration (milliseconds, seconds)
+import Temporal.Exception (ActivityCancelReason (WorkerShutdown))
 import Temporal.Payload (Payload (payloadData, payloadMetadata), PayloadProcessor (..), encode)
 import Temporal.Worker (WorkerConfig (deadlockTimeout, payloadProcessor), configure)
 import qualified Temporal.Workflow as W
@@ -162,6 +163,39 @@ spec =
         workflowHandle <- useClient $ C.start wf.reference "slow-processor-fields" startOptions 41
         useClient (C.waitWorkflowResult workflowHandle)
           `shouldCompleteWith` 42
+
+    specify "reports the activity result when shutdown cancellation arrives during encoding" $ \TestEnv {..} -> do
+      activityThread <- newBarrier
+      encoding <- newBarrier
+      resumeEncoding <- newBarrier
+      resultPayload <- encode defaultCodec (41 :: Int)
+      let activity :: Activity () Int
+          activity = liftIO do
+            myThreadId >>= signalBarrier activityThread
+            pure 41
+          act = provideActivity defaultCodec "late-cancel-activity" activity
+          workflow :: MyWorkflow Int
+          workflow = (+ 1) <$> W.executeActivity act.reference (W.defaultStartActivityOptions $ W.StartToClose $ seconds 5)
+          wf = W.provideWorkflow defaultCodec "late-cancel-workflow" workflow
+          processor =
+            mempty
+              { payloadProcessorEncode = \payload -> do
+                  when (payload == resultPayload) do
+                    signalBarrier encoding ()
+                    waitBarrier resumeEncoding
+                  pure payload
+              }
+          conf = (configure () (wf, act) baseConf) {payloadProcessor = processor}
+      withWorker conf do
+        handle <- useClient $ C.start wf.reference "late-cancel" (defaultStartOptsWithTimeout taskQueue (seconds 10))
+        -- Reproduce a poller that looked up the activity before it finished,
+        -- but only delivers the cancellation once the result is being encoded.
+        let cancelDuringEncoding = do
+              tid <- waitBarrier activityThread
+              waitBarrier encoding
+              throwTo tid WorkerShutdown
+        (cancelDuringEncoding `shouldCompleteWith` ()) `Catch.finally` signalBarrier resumeEncoding ()
+        useClient (C.waitWorkflowResult handle) `shouldCompleteWith` 42
 
     specify "retries activity result decoding without running the workflow's catch handler" $ \TestEnv {..} -> do
       failingResultDecode <- failDecodingOnce "activity-result"
