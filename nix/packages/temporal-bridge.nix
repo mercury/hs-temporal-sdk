@@ -31,7 +31,13 @@ let
           PROTOC_INCLUDE = "${pkgs.protobuf}/include";
         };
         temporal_bridge = attrs: {
-          buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk ];
+          # Newer nixpkgs link zstd dynamically. Without a RUNPATH to it,
+          # linking temporal-sdk-core against the bridge fails.
+          buildInputs = [
+            pkgs.zstd.out
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk ];
+          NIX_LDFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-rpath ${pkgs.zstd.out}/lib";
           postInstall = ''
             ${attrs.postInstall or ""}
             ${pkgs.lib.optionalString pkgs.stdenv.isDarwin ''
