@@ -34,6 +34,10 @@ use serde::{Deserialize, Serialize};
 type WorkerSlot = Arc<RwLock<Option<CoreWorker>>>;
 type WorkerGuard = OwnedRwLockReadGuard<Option<CoreWorker>, CoreWorker>;
 
+// Match the high-level SDK's finalization budget for callers that use Core
+// directly. This bounds only the additional wait after Core shutdown.
+const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct WorkerRef {
     // The mutex protects admission at the FFI boundary. Never hold it across
     // an await. The slot's read guards track calls already admitted to Core.
@@ -1042,13 +1046,17 @@ impl WorkerRef {
         }
     }
 
-    fn finalize_shutdown(&self) -> impl Future<Output = Result<CUnit, WorkerError>> + use<> {
+    fn finalize_shutdown(
+        &self,
+        drain_timeout: Duration,
+    ) -> impl Future<Output = Result<CUnit, WorkerError>> + use<> {
         // Close admission synchronously, before the finalizer is scheduled.
         let slot = self
             .worker
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .take();
+        let runtime = self.runtime.clone();
         async move {
             let already_started = || {
                 WorkerError::new(
@@ -1067,7 +1075,25 @@ impl WorkerRef {
                 .ok_or_else(already_started)?
                 .shutdown()
                 .await;
-            let worker = slot.write().await.take().ok_or_else(already_started)?;
+            let mut drain = Box::pin(slot.write_owned());
+            let worker = match tokio::time::timeout(drain_timeout, &mut drain).await {
+                Ok(mut slot) => slot.take().ok_or_else(already_started)?,
+                Err(_) => {
+                    // Unblock both finalizeShutdown and closeWorker. Keep the
+                    // same writer queued so a late return still runs Core's
+                    // consuming finalizer exactly once, without the FFI handle.
+                    runtime.spawn_supervised(async move {
+                        let worker = drain.await.take();
+                        if let Some(worker) = worker {
+                            worker.finalize_shutdown().await;
+                        }
+                    });
+                    return Err(WorkerError::new(
+                        WorkerErrorCode::SDKError,
+                        "Timed out waiting for in-flight worker calls after Core shutdown",
+                    ));
+                }
+            };
             worker.finalize_shutdown().await;
             Ok(CUnit {})
         }
@@ -1319,7 +1345,7 @@ pub unsafe extern "C" fn hs_temporal_worker_finalize_shutdown(
     };
     worker
         .runtime
-        .spawn_reporting(hs, worker.finalize_shutdown())
+        .spawn_reporting(hs, worker.finalize_shutdown(WORKER_DRAIN_TIMEOUT))
 }
 
 pub struct HistoryPusher {
@@ -1903,6 +1929,33 @@ mod tests {
     }
 
     #[test]
+    fn finalization_wakes_a_blocked_workflow_poll() {
+        use std::task::{Context, Waker};
+
+        let mut runtime = new_test_runtime();
+        let config = byte_array(full_worker_config().to_string().into_bytes());
+        let (worker, _pusher) = new_replay_worker_from(&mut runtime, &config).unwrap();
+        runtime.runtime.core.tokio_handle().block_on(async {
+            // Keep the history stream open and empty. Only shutdown can wake
+            // this poll, which holds a read guard until it returns.
+            let guard = worker
+                .core_worker(WorkerErrorCode::PollShutdownError)
+                .unwrap();
+            let mut poll = std::pin::pin!(async move { guard.poll_workflow_activation().await });
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(poll.as_mut().poll(&mut cx).is_pending());
+
+            let (polled, finalized) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(poll, worker.finalize_shutdown(WORKER_DRAIN_TIMEOUT))
+            })
+            .await
+            .expect("finalization did not wake the workflow poll");
+            assert!(matches!(polled, Err(PollError::ShutDown)));
+            finalized.unwrap();
+        });
+    }
+
+    #[test]
     fn finalization_waits_for_in_flight_bridge_calls() {
         use std::task::{Context, Poll, Waker};
 
@@ -1918,7 +1971,7 @@ mod tests {
                 .core_worker(WorkerErrorCode::CompletionFailure)
                 .unwrap();
             poll.shutdown().await;
-            let mut finalize = std::pin::pin!(worker.finalize_shutdown());
+            let mut finalize = std::pin::pin!(worker.finalize_shutdown(WORKER_DRAIN_TIMEOUT));
             // Finalization closes admission even before Tokio polls the future.
             assert!(worker.try_worker().is_none());
             let mut cx = Context::from_waker(Waker::noop());
@@ -1932,6 +1985,36 @@ mod tests {
                 .await
                 .expect("finalization stalled after both calls returned")
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn timed_out_finalization_still_consumes_the_worker_after_the_call_returns() {
+        let mut runtime = new_test_runtime();
+        let worker = idle_replay_worker(&mut runtime);
+        let slot = worker.worker.lock().unwrap().clone().unwrap();
+        let call = worker.core_worker(WorkerErrorCode::SDKError).unwrap();
+        runtime.runtime.core.tokio_handle().block_on(async move {
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                worker.finalize_shutdown(Duration::ZERO),
+            )
+            .await
+            .expect("stalled call blocked the caller")
+            .err()
+            .unwrap();
+            assert!(matches!(err.code, WorkerErrorCode::SDKError));
+            assert!(err.message.contains("in-flight worker calls"));
+            assert!(worker.try_worker().is_none());
+            drop(worker);
+            drop(call);
+
+            // The queued writer has priority over this reader. Even after
+            // close, the original finalizer must take ownership on release.
+            let slot = tokio::time::timeout(Duration::from_secs(5), slot.read())
+                .await
+                .expect("cleanup stalled after the last call returned");
+            assert!(slot.is_none());
         });
     }
 

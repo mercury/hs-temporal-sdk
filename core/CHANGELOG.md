@@ -4,10 +4,12 @@
 
 ### Behaviour changes
 
-* `finalizeShutdown` now waits for in-flight bridge calls to release the
-  worker. Interrupting a Haskell poll or completion could previously leave
-  its Tokio task holding a reference and cause a spurious `SDKError` during
-  shutdown.
+* After Core shuts down, `finalizeShutdown` now waits up to five seconds
+  for in-flight bridge calls to release the worker. Previously an interrupted
+  Haskell poll or completion could leave a Tokio task holding a reference
+  and cause an immediate `SDKError`. If this wait times out, callers receive
+  an `SDKError`, `closeWorker` can return, and Rust finishes cleanup when the
+  last call returns. This limit applies only to the wait after Core shutdown.
 * `ClientConfig.metadata` is now sent as gRPC headers on every RPC call.
   Before, the bridge decoded it and then dropped it. An invalid header key or
   value now makes `connectClient` fail with `ClientConnectionError`.
