@@ -364,13 +364,19 @@ impl Runtime {
         T: RawPointerConverter<T> + 'static,
         E: RawPointerConverter<E> + 'static,
     {
-        let handle = self.core.tokio_handle();
         let try_put_mvar = self.try_put_mvar;
-        let runtime =
-            CoreRuntimeKeepAlive::new(self.core.clone(), self.core_runtime_dropper.clone());
-        let task = handle.spawn(async move {
+        self.spawn_supervised(async move {
             callback.put_result(try_put_mvar, fut.await);
         });
+    }
+
+    /// Keep the runtime alive until the task exits, even if the Haskell
+    /// caller has already closed the handle and released its runtime.
+    pub(crate) fn spawn_supervised(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        let handle = self.core.tokio_handle();
+        let runtime =
+            CoreRuntimeKeepAlive::new(self.core.clone(), self.core_runtime_dropper.clone());
+        let task = handle.spawn(fut);
 
         // Detached Tokio tasks do not propagate panics. Supervise this one so
         // a panic remains fail-fast, as it was when `block_on` ran inside the C

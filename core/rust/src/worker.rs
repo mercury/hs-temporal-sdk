@@ -4,7 +4,7 @@ use prost::Message;
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::str;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use temporalio_common::Worker;
 use temporalio_common::errors::{PollError, WorkflowErrorType};
@@ -19,9 +19,10 @@ use temporalio_common::worker::{
 use temporalio_sdk_core::replay::{HistoryForReplay, ReplayWorkerInput};
 use temporalio_sdk_core::{
     FixedSizeSlotSupplier, ResourceBasedSlotsOptions, ResourceSlotOptions, SlotSupplierOptions,
-    TunerBuilder, TunerHolder, TunerHolderOptions,
+    TunerBuilder, TunerHolder, TunerHolderOptions, Worker as CoreWorker,
 };
 use tokio::sync::mpsc::{Sender, channel};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::client;
@@ -30,8 +31,17 @@ use crate::runtime::{
 };
 use serde::{Deserialize, Serialize};
 
+type WorkerSlot = Arc<RwLock<Option<CoreWorker>>>;
+type WorkerGuard = OwnedRwLockReadGuard<Option<CoreWorker>, CoreWorker>;
+
+// Match the high-level SDK's finalization budget for callers that use Core
+// directly. This bounds only the additional wait after Core shutdown.
+const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct WorkerRef {
-    worker: Option<Arc<temporalio_sdk_core::Worker>>,
+    // The mutex protects admission at the FFI boundary. Never hold it across
+    // an await. The slot's read guards track calls already admitted to Core.
+    worker: Mutex<Option<WorkerSlot>>,
     runtime: runtime::Runtime,
 }
 
@@ -744,10 +754,7 @@ fn new_worker(client: &client::ClientRef, config: WorkerConfig) -> Result<Worker
         code: WorkerErrorCode::InitWorkerFailed,
         message: format!("Failed creating worker: {}", err),
     })?;
-    Ok(WorkerRef {
-        worker: Some(Arc::new(worker)),
-        runtime: client.runtime.clone(),
-    })
+    Ok(WorkerRef::new(worker, client.runtime.clone()))
 }
 
 // TODO: [publish-crate]
@@ -824,18 +831,16 @@ fn new_replay_worker(
     enter_sync!(runtime_ref.runtime);
     let config: temporalio_sdk_core::WorkerConfig = config.try_into()?;
     let (history_pusher, stream) = HistoryPusher::new(runtime_ref.runtime.clone());
-    let worker = WorkerRef {
-        worker: Some(Arc::new(
-            temporalio_sdk_core::init_replay_worker(ReplayWorkerInput::new(config, stream))
-                .map_err(|err| WorkerError {
-                    code: WorkerErrorCode::InitReplayWorkerFailed,
-                    message: format!("Failed creating replay worker: {}", err),
-                })?,
-        )),
-        runtime: runtime_ref.runtime.clone(),
-    };
+    let worker = temporalio_sdk_core::init_replay_worker(ReplayWorkerInput::new(config, stream))
+        .map_err(|err| WorkerError {
+            code: WorkerErrorCode::InitReplayWorkerFailed,
+            message: format!("Failed creating replay worker: {}", err),
+        })?;
 
-    Ok((worker, history_pusher))
+    Ok((
+        WorkerRef::new(worker, runtime_ref.runtime.clone()),
+        history_pusher,
+    ))
 }
 
 // TODO: [publish-crate]
@@ -880,16 +885,24 @@ fn poll_error(err: PollError, failure_prefix: &str) -> WorkerError {
 }
 
 impl WorkerRef {
-    /// The Core worker, unless finalization has already taken it.
-    ///
-    /// Haskell checks the worker lifecycle before each call, but a call can
-    /// still race with `finalize_shutdown`; report that as `code`.
-    fn core_worker(
-        &self,
-        code: WorkerErrorCode,
-    ) -> Result<Arc<temporalio_sdk_core::Worker>, WorkerError> {
-        self.worker
-            .clone()
+    fn new(worker: CoreWorker, runtime: runtime::Runtime) -> Self {
+        let slot = Arc::new(RwLock::new(Some(worker)));
+        Self {
+            worker: Mutex::new(Some(slot)),
+            runtime,
+        }
+    }
+
+    // Acquire the guard before spawning the task. Calls that passed Haskell's
+    // lifecycle check can still race with finalization at the FFI boundary.
+    fn try_worker(&self) -> Option<WorkerGuard> {
+        let slot = self.worker.lock().unwrap_or_else(|err| err.into_inner());
+        let guard = slot.as_ref()?.clone().try_read_owned().ok()?;
+        OwnedRwLockReadGuard::try_map(guard, Option::as_ref).ok()
+    }
+
+    fn core_worker(&self, code: WorkerErrorCode) -> Result<WorkerGuard, WorkerError> {
+        self.try_worker()
             .ok_or_else(|| WorkerError::new(code, "Worker finalization has already started"))
     }
 
@@ -1007,7 +1020,7 @@ impl WorkerRef {
             message: format!("{}", err),
         });
 
-        match self.worker.as_ref() {
+        match self.try_worker() {
             None => Ok(()),
             Some(worker) => {
                 worker.record_activity_heartbeat(heartbeat?);
@@ -1019,7 +1032,7 @@ impl WorkerRef {
 
     fn request_workflow_eviction(&self, run_id: &str) {
         // There is nothing to evict once finalization has taken the worker.
-        if let Some(worker) = &self.worker {
+        if let Some(worker) = self.try_worker() {
             enter_sync!(self.runtime);
             worker.request_workflow_eviction(run_id);
         }
@@ -1028,38 +1041,62 @@ impl WorkerRef {
     fn initiate_shutdown(&self) {
         // Finalization consumes the inner worker. Treat a repeated shutdown
         // request as complete instead of panicking across the C ABI boundary.
-        if let Some(worker) = &self.worker {
+        if let Some(worker) = self.try_worker() {
             worker.initiate_shutdown();
         }
     }
 
-    fn finalize_shutdown(&mut self, hs: HsCallback<CUnit, CWorkerError>) {
-        let core_worker = self.worker.take();
-        self.runtime.spawn_reporting(hs, async move {
-            let Some(core_worker) = core_worker else {
-                return Err(WorkerError::new(
+    fn finalize_shutdown(
+        &self,
+        drain_timeout: Duration,
+    ) -> impl Future<Output = Result<CUnit, WorkerError>> + use<> {
+        // Close admission synchronously, before the finalizer is scheduled.
+        let slot = self
+            .worker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        let runtime = self.runtime.clone();
+        async move {
+            let already_started = || {
+                WorkerError::new(
                     WorkerErrorCode::SDKError,
                     "Worker finalization has already started",
-                ));
+                )
             };
-            // An interrupted Haskell wait does not cancel its Tokio task. Wait
-            // for Core shutdown before unwrapping so any outstanding poll or
-            // completion task can finish and release its worker reference.
-            core_worker.shutdown().await;
-            match Arc::try_unwrap(core_worker) {
-                Ok(worker) => {
-                    worker.finalize_shutdown().await;
-                    Ok(CUnit {})
+            let slot = slot.ok_or_else(already_started)?;
+
+            // Shutdown wakes outstanding polls. It cannot tell us when the
+            // Tokio tasks that serve interrupted Haskell calls release their
+            // guards. Wait for exclusive access only after waking the polls.
+            slot.read()
+                .await
+                .as_ref()
+                .ok_or_else(already_started)?
+                .shutdown()
+                .await;
+            let mut drain = Box::pin(slot.write_owned());
+            let worker = match tokio::time::timeout(drain_timeout, &mut drain).await {
+                Ok(mut slot) => slot.take().ok_or_else(already_started)?,
+                Err(_) => {
+                    // Unblock both finalizeShutdown and closeWorker. Keep the
+                    // same writer queued so a late return still runs Core's
+                    // consuming finalizer exactly once, without the FFI handle.
+                    runtime.spawn_supervised(async move {
+                        let worker = drain.await.take();
+                        if let Some(worker) = worker {
+                            worker.finalize_shutdown().await;
+                        }
+                    });
+                    return Err(WorkerError::new(
+                        WorkerErrorCode::SDKError,
+                        "Timed out waiting for in-flight worker calls after Core shutdown",
+                    ));
                 }
-                Err(arc) => Err(WorkerError::new(
-                    WorkerErrorCode::SDKError,
-                    format!(
-                        "Cannot finalize, expected 1 reference, got {}",
-                        Arc::strong_count(&arc)
-                    ),
-                )),
-            }
-        })
+            };
+            worker.finalize_shutdown().await;
+            Ok(CUnit {})
+        }
     }
 }
 
@@ -1075,7 +1112,7 @@ pub unsafe extern "C" fn hs_temporal_validate_worker(
     error_slot: *mut *mut CWorkerValidationError,
     result_slot: *mut *mut CUnit,
 ) {
-    let worker = unsafe { &mut *worker };
+    let worker = unsafe { &*worker };
     let hs = HsCallback {
         mvar,
         cap,
@@ -1299,14 +1336,16 @@ pub unsafe extern "C" fn hs_temporal_worker_finalize_shutdown(
     error_slot: *mut *mut CWorkerError,
     result_slot: *mut *mut CUnit,
 ) {
-    let worker = unsafe { &mut *worker };
+    let worker = unsafe { &*worker };
     let hs = HsCallback {
         mvar,
         cap,
         error_slot,
         result_slot,
     };
-    worker.finalize_shutdown(hs)
+    worker
+        .runtime
+        .spawn_reporting(hs, worker.finalize_shutdown(WORKER_DRAIN_TIMEOUT))
 }
 
 pub struct HistoryPusher {
@@ -1882,13 +1921,118 @@ mod tests {
         assert_eq!(err.message, "worker config pointer is null");
     }
 
+    fn idle_replay_worker(runtime: &mut runtime::RuntimeRef) -> WorkerRef {
+        let config = byte_array(full_worker_config().to_string().into_bytes());
+        let (worker, mut pusher) = new_replay_worker_from(runtime, &config).unwrap();
+        pusher.close();
+        worker
+    }
+
+    #[test]
+    fn finalization_wakes_a_blocked_workflow_poll() {
+        use std::task::{Context, Waker};
+
+        let mut runtime = new_test_runtime();
+        let config = byte_array(full_worker_config().to_string().into_bytes());
+        let (worker, _pusher) = new_replay_worker_from(&mut runtime, &config).unwrap();
+        runtime.runtime.core.tokio_handle().block_on(async {
+            // Keep the history stream open and empty. Only shutdown can wake
+            // this poll, which holds a read guard until it returns.
+            let guard = worker
+                .core_worker(WorkerErrorCode::PollShutdownError)
+                .unwrap();
+            let mut poll = std::pin::pin!(async move { guard.poll_workflow_activation().await });
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(poll.as_mut().poll(&mut cx).is_pending());
+
+            let (polled, finalized) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(poll, worker.finalize_shutdown(WORKER_DRAIN_TIMEOUT))
+            })
+            .await
+            .expect("finalization did not wake the workflow poll");
+            assert!(matches!(polled, Err(PollError::ShutDown)));
+            finalized.unwrap();
+        });
+    }
+
+    #[test]
+    fn finalization_waits_for_in_flight_bridge_calls() {
+        use std::task::{Context, Poll, Waker};
+
+        let mut runtime = new_test_runtime();
+        let worker = idle_replay_worker(&mut runtime);
+        runtime.runtime.core.tokio_handle().block_on(async {
+            // A Haskell waiter can be interrupted while its Tokio task still
+            // owns the worker, even after Core reports shutdown complete.
+            let poll = worker
+                .core_worker(WorkerErrorCode::PollShutdownError)
+                .unwrap();
+            let completion = worker
+                .core_worker(WorkerErrorCode::CompletionFailure)
+                .unwrap();
+            poll.shutdown().await;
+            let mut finalize = std::pin::pin!(worker.finalize_shutdown(WORKER_DRAIN_TIMEOUT));
+            // Finalization closes admission even before Tokio polls the future.
+            assert!(worker.try_worker().is_none());
+            let mut cx = Context::from_waker(Waker::noop());
+            if let Poll::Ready(result) = finalize.as_mut().poll(&mut cx) {
+                panic!("finalized with calls in flight: {:?}", result.err());
+            }
+            drop(poll);
+            assert!(finalize.as_mut().poll(&mut cx).is_pending());
+            drop(completion);
+            tokio::time::timeout(Duration::from_secs(5), finalize)
+                .await
+                .expect("finalization stalled after both calls returned")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn timed_out_finalization_still_consumes_the_worker_after_the_call_returns() {
+        let mut runtime = new_test_runtime();
+        let worker = idle_replay_worker(&mut runtime);
+        let slot = worker.worker.lock().unwrap().clone().unwrap();
+        let call = worker.core_worker(WorkerErrorCode::SDKError).unwrap();
+        runtime.runtime.core.tokio_handle().block_on(async move {
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                worker.finalize_shutdown(Duration::ZERO),
+            )
+            .await
+            .expect("stalled call blocked the caller")
+            .err()
+            .unwrap();
+            assert!(matches!(err.code, WorkerErrorCode::SDKError));
+            assert!(err.message.contains("in-flight worker calls"));
+            assert!(worker.try_worker().is_none());
+            drop(worker);
+            drop(call);
+
+            // The queued writer has priority over this reader. Even after
+            // close, the original finalizer must take ownership on release.
+            let slot = tokio::time::timeout(Duration::from_secs(5), slot.read())
+                .await
+                .expect("cleanup stalled after the last call returned");
+            assert!(slot.is_none());
+        });
+    }
+
     #[test]
     fn calls_after_finalization_report_errors() {
-        let runtime = new_test_runtime();
-        let mut worker = WorkerRef {
-            worker: None,
-            runtime: runtime.runtime.clone(),
-        };
+        let mut runtime = new_test_runtime();
+        let mut worker = idle_replay_worker(&mut runtime);
+        let result: Result<CUnit, CWorkerError> =
+            call_bridge(|mvar, cap, error_slot, result_slot| unsafe {
+                hs_temporal_worker_finalize_shutdown(
+                    &mut worker,
+                    mvar,
+                    cap,
+                    error_slot,
+                    result_slot,
+                )
+            });
+        assert!(result.is_ok());
 
         let result: Result<CArray<u8>, CWorkerError> =
             call_bridge(|mvar, cap, error_slot, result_slot| {
