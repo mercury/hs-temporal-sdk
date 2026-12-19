@@ -31,7 +31,10 @@ let
           PROTOC_INCLUDE = "${pkgs.protobuf}/include";
         };
         temporal_bridge = attrs: {
-          buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk ];
+          buildInputs = [ pkgs.zstd.dev ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk ];
+          # The dev output lets the link find libzstd, but the Rust build
+          # records no runpath to it, so add one.
+          NIX_LDFLAGS = "-rpath ${pkgs.zstd.out}/lib";
           postInstall = ''
             ${attrs.postInstall or ""}
             ${pkgs.lib.optionalString pkgs.stdenv.isDarwin ''
