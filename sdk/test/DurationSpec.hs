@@ -273,6 +273,13 @@ spec = describe "Duration" $ do
       eitherDecode "\"0.000000001s\"" `shouldBe` Right (mkDuration 0 1)
     it "parses trailing decimal point" $
       eitherDecode "\"5.s\"" `shouldBe` Right (mkDuration 5 0)
+    it "rejects non-digits after the ninth fractional digit" $
+      eitherDecode @Duration "\"1.000000000ms\"" `shouldSatisfy` isLeft
+    it "still truncates sub-nanosecond digits" $
+      eitherDecode "\"-1.1234567899s\"" `shouldBe` Right (mkDuration (-1) (-123_456_789))
+    it "requires a digit and only one leading sign" $
+      for_ ["s", "-s", ".s", "--2s", "1.-5s"] $ \bad ->
+        eitherDecode @Duration (encode (bad :: T.Text)) `shouldSatisfy` isLeft
     it "rejects missing suffix" $
       eitherDecode @Duration "\"10\"" `shouldSatisfy` isLeft
     it "rejects garbage" $
