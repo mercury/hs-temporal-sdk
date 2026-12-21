@@ -293,8 +293,8 @@ addDurationToSystemTime (Duration durSecs durNanos) (MkSystemTime sysSecs sysNan
   let
     -- Convert Word32 to Int64 for safe addition
     totalNanos = fromIntegral sysNanos + fromIntegral durNanos
-    -- Normalize the result to handle nanosecond overflow/underflow
-    (# overflowSecs, finalNanos #) = normalize 0 totalNanos
+    -- SystemTime needs a non-negative remainder, even before the epoch.
+    (overflowSecs, finalNanos) = totalNanos `divMod` 1_000_000_000
     -- Add all seconds together
     finalSecs = sysSecs + durSecs + overflowSecs
   in

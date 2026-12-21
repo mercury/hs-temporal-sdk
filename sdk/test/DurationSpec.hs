@@ -147,6 +147,10 @@ spec = describe "Duration" $ do
       let duration = mkDuration 1 (-500_000_000)
       let time = MkSystemTime 0 600_000_000
       addDurationToSystemTime duration time `shouldBe` MkSystemTime 1 100_000_000
+    it "borrows a second when subtracting across the epoch" $ do
+      let duration = mkDuration 0 (-500_000_000)
+      let time = MkSystemTime 0 100_000_000
+      addDurationToSystemTime duration time `shouldBe` MkSystemTime (-1) 600_000_000
     it "handles max nanoseconds" $ do
       let duration = mkDuration 0 1
       let time = MkSystemTime 0 999_999_999
@@ -176,7 +180,7 @@ spec = describe "Duration" $ do
       assert $ systemSeconds result >= 0
 
     it "roundtrips with diffSystemTime" $ hedgehog $ do
-      duration <- forAll genPositiveSafeDuration
+      duration <- forAll genSafeDuration
       time <- forAll genSafeSystemTime
       let newTime = addDurationToSystemTime duration time
       let diff = diffSystemTime time newTime
