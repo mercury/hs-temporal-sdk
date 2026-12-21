@@ -44,8 +44,10 @@ module Temporal.Duration (
   renderDuration,
 ) where
 
+import Control.Monad (unless)
 import Data.Aeson
 import Data.Aeson.Types (Parser)
+import Data.Char (isDigit)
 import Data.Data
 import Data.Fixed
 import Data.Int (Int32, Int64)
@@ -128,6 +130,10 @@ parseDurationBody body = do
         _ -> (False, body)
       sign :: (Num a) => a -> a
       sign = if isNeg then negate else id
+  -- Validate before truncating sub-nanosecond digits. Otherwise a value
+  -- such as "1.000000000ms" is silently read as one second.
+  unless (T.any isDigit rest && T.all (\c -> isDigit c || c == '.') rest) $
+    Left $ "Invalid duration: " <> show body
   case T.splitOn "." rest of
     [wholePart] -> do
       secs <- parseField "seconds" wholePart
